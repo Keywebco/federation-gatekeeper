@@ -7,10 +7,20 @@ services:
     branch: main
     healthCheckPath: /health
     envVars:
-      - key: API_KEY
+      # Five-provider chain (app/main.py). A provider is skipped when its
+      # key is not set. Set all five: MiMo, DeepSeek, Gemini, Grok, DeepAI.
+      # API_KEY and API_BASE (Emergent) were removed — the /ask path no
+      # longer posts to Emergent.
+      - key: MIMO_API_KEY
         sync: false
-      - key: API_BASE
-        value: https://integrations.emergentagent.com/llm
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: XAI_API_KEY
+        sync: false
+      - key: DEEPAI_API_KEY
+        sync: false
       - key: GITHUB_TOKEN
         sync: false
       - key: VAULT_REPO
