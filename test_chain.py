@@ -1,0 +1,179 @@
+"""Gatekeeper five-provider chain — smoke tests.
+
+No real keys, no real network: httpx is faked. Run with:
+    python3 test_chain.py
+from the repo root (or anywhere with the app package importable).
+"""
+import asyncio
+import importlib
+import os
+import sys
+import unittest
+from pathlib import Path
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+CHAIN_KEYS = ["MIMO_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "DEEPAI_API_KEY"]
+DUMMY = {k: "dummy-" + k.lower() for k in CHAIN_KEYS}
+
+
+class FakeResponse:
+    def __init__(self, status=200, payload=None):
+        self.status_code = status
+        self._payload = payload or {}
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(
+                f"{self.status_code} error",
+                request=httpx.Request("POST", "http://test.invalid"),
+                response=self,
+            )
+
+    def json(self):
+        return self._payload
+
+
+class FakeClient:
+    """Stands in for httpx.AsyncClient. handler decides the reply per URL."""
+    handler = None
+    calls = []
+
+    def __init__(self, *a, **kw):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def post(self, url, headers=None, json=None, data=None):
+        FakeClient.calls.append({"url": url, "headers": headers, "json": json, "data": data})
+        return await FakeClient.handler(url, headers, json, data)
+
+
+def load_main(env):
+    """(Re)import app.main with exactly `env` as the chain-key environment."""
+    for k in CHAIN_KEYS:
+        os.environ.pop(k, None)
+    os.environ.update(env)
+    import app.main as main
+    importlib.reload(main)
+    return main
+
+
+class ChainTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import app.main as main
+        cls._real_client = main.httpx.AsyncClient
+        main.httpx.AsyncClient = FakeClient
+
+    @classmethod
+    def tearDownClass(cls):
+        import app.main as main
+        main.httpx.AsyncClient = cls._real_client
+
+    def setUp(self):
+        FakeClient.calls = []
+        FakeClient.handler = None
+
+    def test_provider_table_order_and_models(self):
+        main = load_main(DUMMY)
+        names = [p["name"] for p in main.PROVIDERS]
+        self.assertEqual(names, ["mimo", "deepseek", "gemini", "grok", "deepai"])
+        models = {p["name"]: p["model"] for p in main.PROVIDERS}
+        self.assertEqual(models, {
+            "mimo": "mimo-v2.6-flash",
+            "deepseek": "deepseek-chat",
+            "gemini": "gemini-2.5-pro",
+            "grok": "grok-4.7",
+            "deepai": "text-generator",
+        })
+        kinds = {p["name"]: p["kind"] for p in main.PROVIDERS}
+        self.assertEqual(kinds["deepai"], "deepai")
+        self.assertTrue(all(kinds[n] == "openai" for n in names[:4]))
+        # chain order is the configured order when all keys are set
+        self.assertEqual([p["name"] for p in main.build_providers()], names)
+
+    def test_no_emergent_host_anywhere(self):
+        main = load_main(DUMMY)
+        src = Path(main.__file__).read_text()
+        self.assertNotIn("emergentagent.com", src.lower())
+        for p in main.PROVIDERS:
+            self.assertNotIn("emergent", (p["base"] + p["path"]).lower())
+        # no Emergent env names are read
+        self.assertNotIn('os.getenv("API_KEY"', src)
+        self.assertNotIn('os.getenv("API_BASE"', src)
+
+    def test_no_keys_configured(self):
+        main = load_main({})
+        self.assertEqual(main.build_providers(), [])
+        answer = asyncio.run(main.llm_query("hello"))
+        self.assertEqual(answer, "(LLM not configured)")
+        self.assertEqual(FakeClient.calls, [])
+
+    def test_chain_falls_through_to_deepseek(self):
+        main = load_main(DUMMY)
+
+        async def handler(url, headers, json, data):
+            if "xiaomimimo" in url:
+                return FakeResponse(401, {"error": "bad key"})
+            if "deepseek" in url:
+                return FakeResponse(200, {"choices": [{"message": {"content": "deepseek answered"}}]})
+            return FakeResponse(500, {})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("what is in the vault?"))
+        self.assertEqual(answer, "deepseek answered")
+        self.assertEqual(main.LAST_PROVIDER, "deepseek")
+        tried = [c["url"] for c in FakeClient.calls]
+        self.assertTrue(any("xiaomimimo" in u for u in tried))
+        self.assertTrue(any("deepseek" in u for u in tried))
+        self.assertFalse(any("generativelanguage" in u for u in tried))
+        # the deepseek call carried a Bearer key and the model name
+        ds = [c for c in FakeClient.calls if "deepseek" in c["url"]][0]
+        self.assertTrue(ds["headers"]["Authorization"].startswith("Bearer dummy-"))
+        self.assertEqual(ds["json"]["model"], "deepseek-chat")
+
+    def test_deepai_adapter_uses_form_data_and_api_key_header(self):
+        main = load_main({"DEEPAI_API_KEY": "dummy-deapai_api_key"})
+
+        async def handler(url, headers, json, data):
+            self.assertIn("api.deepai.org", url)
+            self.assertEqual(headers.get("api-key"), "dummy-deapai_api_key")
+            self.assertIsInstance(data, dict)
+            self.assertIn("text", data)
+            self.assertIn("vault", data["text"].lower())
+            return FakeResponse(200, {"output": "deepai answered"})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("what is in the vault?", context="some vault text"))
+        self.assertEqual(answer, "deepai answered")
+        self.assertEqual(main.LAST_PROVIDER, "deepai")
+
+    def test_all_providers_down_reports_failure(self):
+        main = load_main(DUMMY)
+
+        async def handler(url, headers, json, data):
+            return FakeResponse(500, {"error": "down"})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("hello"))
+        self.assertTrue(answer.startswith("(LLM query failed:"))
+        self.assertEqual(len(FakeClient.calls), 5)
+
+    def test_status_reports_chain_names_only(self):
+        main = load_main({"MIMO_API_KEY": "dummy-mimo_api_key", "GEMINI_API_KEY": "dummy-gemini_api_key"})
+        # /status is a plain async function returning a dict
+        result = asyncio.run(main.status())
+        self.assertEqual(result["llm"]["providers"], ["mimo", "gemini"])
+        self.assertTrue(result["llm"]["configured"])
+        self.assertNotIn("dummy-", str(result))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

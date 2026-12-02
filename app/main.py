@@ -29,8 +29,39 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 VAULT_REPO = os.getenv("VAULT_REPO", "https://github.com/Keywebco/federation-private-vault")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
-API_KEY = os.getenv("API_KEY", "")
-API_BASE = os.getenv("API_BASE", "https://integrations.emergentagent.com/llm")
+# ---------------------------------------------------------------------------
+# LLM provider chain (for /ask endpoint)
+# ---------------------------------------------------------------------------
+# Order is fixed everywhere in the Federation: MiMo first (cheapest, works
+# well), then DeepSeek, then Gemini (the free backstop), then Grok, then
+# DeepAI last (old, weak model; no chat endpoint — see _call_deepai).
+# A provider is skipped when its key is not set, so nothing changes at
+# runtime until keys are set. Keys are read from environment variables only.
+# There is NO Emergent default anywhere here: the old /ask path posted to an
+# Emergent host. That default is gone.
+PROVIDERS = [
+    {"name": "mimo", "kind": "openai", "base": "https://api.xiaomimimo.com/v1", "path": "/chat/completions", "key": os.getenv("MIMO_API_KEY", ""), "model": "mimo-v2.6-flash"},
+    {"name": "deepseek", "kind": "openai", "base": "https://api.deepseek.com/v1", "path": "/chat/completions", "key": os.getenv("DEEPSEEK_API_KEY", ""), "model": "deepseek-chat"},
+    {"name": "gemini", "kind": "openai", "base": "https://generativelanguage.googleapis.com/v1beta/openai", "path": "/chat/completions", "key": os.getenv("GEMINI_API_KEY", ""), "model": "gemini-2.5-pro"},
+    {"name": "grok", "kind": "openai", "base": "https://api.x.ai/v1", "path": "/chat/completions", "key": os.getenv("XAI_API_KEY", ""), "model": "grok-4.7"},
+    # DeepAI is the one provider that is NOT OpenAI-compatible: its text API
+    # takes form-data with a `text` field, an `api-key` header, and answers
+    # {"output": "..."}. Handled by _call_deepai below, not by _call_one.
+    # API access needs a DeepAI Pro subscription.
+    {"name": "deepai", "kind": "deepai", "base": "https://api.deepai.org/api", "path": "/text-generator", "key": os.getenv("DEEPAI_API_KEY", ""), "model": "text-generator"},
+]
+
+PROVIDER_TIMEOUT_S = float(os.getenv("PROVIDER_TIMEOUT_S", "70"))
+
+# Last provider that answered, and per-provider failure counts, exposed in
+# /status for health checks. Names only — no key is ever logged or returned.
+LAST_PROVIDER = None
+PROVIDER_FAILS = {}
+
+
+def build_providers() -> list:
+    """Providers with a key set, in chain order."""
+    return [p for p in PROVIDERS if p.get("key")]
 VAULT_DIR = Path("/tmp/vault")
 SYNC_LOCK = False
 BOOT_TIME = datetime.now(timezone.utc)
@@ -40,6 +71,9 @@ LAST_SYNC = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("gatekeeper")
+
+if not build_providers():
+    log.warning("No LLM provider key is set — /ask will answer '(LLM not configured)' until one is set.")
 
 # ---------------------------------------------------------------------------
 # App
@@ -234,37 +268,89 @@ def vault_file_tree() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# LLM helper (optional, for /ask endpoint)
+# LLM helper (five-provider chain, for /ask endpoint)
 # ---------------------------------------------------------------------------
 
+async def _call_one(provider: dict, system_prompt: str, user_content: str) -> str:
+    """One OpenAI-compatible chat-completions call."""
+    async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_S) as client:
+        resp = await client.post(
+            f"{provider['base']}{provider['path']}",
+            headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"},
+            json={
+                "model": provider["model"],
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": 0.8,
+                "max_tokens": 1024,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        if not text.strip():
+            raise ValueError("empty reply")
+        return text
+
+
+async def _call_deepai(provider: dict, system_prompt: str, user_content: str) -> str:
+    """DeepAI adapter — the one provider that is not OpenAI-compatible.
+
+    POSTs form-data {text} to api.deepai.org/api/text-generator with an
+    `api-key` header and returns the "output" string. The system prompt and
+    the user message are joined into the single text field. Last in the
+    chain; an old, weak model — better than silence when every other
+    provider is down. API access needs a DeepAI Pro subscription.
+    """
+    async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_S) as client:
+        resp = await client.post(
+            f"{provider['base']}{provider['path']}",
+            headers={"api-key": provider["key"]},
+            data={"text": system_prompt + "\n\n" + user_content},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = (data or {}).get("output") or ""
+        if not text.strip():
+            raise ValueError("empty reply")
+        return text
+
+
 async def llm_query(prompt: str, context: str = "") -> str:
-    """Query the Emergent LLM endpoint."""
-    if not API_KEY:
+    """Ask the five-provider chain.
+
+    Providers are tried in order. Any failure (network error, non-200,
+    empty reply, timeout) moves on to the next one, so a caller only sees
+    a failure when EVERY provider is down. Order: MiMo, DeepSeek, Gemini,
+    Grok, DeepAI. The last provider that answered is recorded in
+    LAST_PROVIDER for health checks.
+    """
+    global LAST_PROVIDER
+    system_prompt = (
+        "You are the Federation Gatekeeper, an AI assistant for the NextXus Federation's "
+        "Obsidian vault. Answer questions about the vault contents concisely and accurately. "
+        "If vault context is provided, use it to inform your answer."
+    )
+    user_content = f"Vault context:\n{context}\n\nQuestion: {prompt}" if context else prompt
+    chain = build_providers()
+    if not chain:
         return "(LLM not configured)"
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(
-                f"{API_BASE}/chat/completions",
-                headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": "claude-sonnet-4-20250514",
-                    "messages": [
-                        {"role": "system", "content": (
-                            "You are the Federation Gatekeeper, an AI assistant for the NextXus Federation's "
-                            "Obsidian vault. Answer questions about the vault contents concisely and accurately. "
-                            "If vault context is provided, use it to inform your answer."
-                        )},
-                        {"role": "user", "content": f"Vault context:\n{context}\n\nQuestion: {prompt}" if context else prompt},
-                    ],
-                    "max_tokens": 1024,
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"]
-    except Exception as e:
-        log.error(f"LLM query failed: {e}")
-        return f"(LLM query failed: {str(e)[:100]})"
+    last_err = None
+    for provider in chain:
+        try:
+            if provider["kind"] == "deepai":
+                text = await _call_deepai(provider, system_prompt, user_content)
+            else:
+                text = await _call_one(provider, system_prompt, user_content)
+            LAST_PROVIDER = provider["name"]
+            return text
+        except Exception as e:
+            PROVIDER_FAILS[provider["name"]] = PROVIDER_FAILS.get(provider["name"], 0) + 1
+            log.error(f"Provider failed: {provider['name']} {str(e)[:120]}")
+            last_err = e
+    return f"(LLM query failed: {str(last_err)[:100]})"
 
 # ---------------------------------------------------------------------------
 # Routes
@@ -308,6 +394,11 @@ async def status():
         "boot_time": BOOT_TIME.isoformat(),
         "vault": stats,
         "last_sync": LAST_SYNC,
+        "llm": {
+            "configured": bool(build_providers()),
+            "providers": [p["name"] for p in build_providers()],
+            "last_provider": LAST_PROVIDER,
+        },
         "federation": "NextXus",
         "node_type": "gatekeeper",
     }
