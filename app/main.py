@@ -44,7 +44,10 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 PROVIDERS = [
     {"name": "mimo", "kind": "openai", "base": "https://api.xiaomimimo.com/v1", "path": "/chat/completions", "key": os.getenv("MIMO_API_KEY", ""), "model": "mimo-v2.6-flash"},
     {"name": "deepseek", "kind": "openai", "base": "https://api.deepseek.com/v1", "path": "/chat/completions", "key": os.getenv("DEEPSEEK_API_KEY", ""), "model": "deepseek-chat"},
-    {"name": "gemini", "kind": "openai", "base": "https://generativelanguage.googleapis.com/v1beta/openai", "path": "/chat/completions", "key": os.getenv("GEMINI_API_KEY", ""), "model": "gemini-2.5-pro"},
+    {"name": "gemini", "kind": "openai", "base": "https://generativelanguage.googleapis.com/v1beta/openai", "path": "/chat/completions", "key": os.getenv("GEMINI_API_KEY", ""), "model": "gemini-3.8-flash",
+     # gemini-2.5-pro was retired by Google (routing ended with 404s by 2026-12-06).
+     # Tried in order; a 404 (model gone) moves to the next name.
+     "models": [m.strip() for m in os.getenv("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-2.5-flash-lite").split(",") if m.strip()]},
     # DeepAI is the one provider that is NOT OpenAI-compatible: its text API
     # takes form-data with a `text` field, an `api-key` header, and answers
     # {"output": "..."}. Handled by _call_deepai below, not by _call_one.
@@ -273,27 +276,47 @@ def vault_file_tree() -> list[str]:
 # ---------------------------------------------------------------------------
 
 async def _call_one(provider: dict, system_prompt: str, user_content: str, max_tokens: int = 1024) -> str:
-    """One OpenAI-compatible chat-completions call."""
+    """One OpenAI-compatible chat-completions call.
+
+    A provider may list several model names ("models"); a 404 (model
+    retired) moves to the next name. A 400 is retried once without
+    temperature, which some newer models no longer accept.
+    """
+    models = provider.get("models") or [provider["model"]]
+    last_exc = None
     async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_S) as client:
-        resp = await client.post(
-            f"{provider['base']}{provider['path']}",
-            headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"},
-            json={
-                "model": provider["model"],
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-                "temperature": 0.8,
-                "max_tokens": max_tokens,
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        if not text.strip():
-            raise ValueError("empty reply")
-        return text
+        for model in models:
+            for with_temp in (True, False):
+                payload = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                    "max_tokens": max_tokens,
+                }
+                if with_temp:
+                    payload["temperature"] = 0.8
+                resp = await client.post(
+                    f"{provider['base']}{provider['path']}",
+                    headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"},
+                    json=payload,
+                )
+                try:
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError as e:
+                    last_exc = e
+                    if resp.status_code == 400 and with_temp:
+                        continue  # retry without temperature
+                    if resp.status_code in (400, 404) and len(models) > 1:
+                        break  # next model name
+                    raise
+                data = resp.json()
+                text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                if not text.strip():
+                    raise ValueError("empty reply")
+                return text
+    raise last_exc or ValueError("no model answered")
 
 
 async def _call_deepai(provider: dict, system_prompt: str, user_content: str) -> str:

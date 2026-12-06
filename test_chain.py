@@ -89,7 +89,7 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(models, {
             "mimo": "mimo-v2.6-flash",
             "deepseek": "deepseek-chat",
-            "gemini": "gemini-2.5-pro",
+            "gemini": "gemini-3.8-flash",
             "deepai": "text-generator",
         })
         kinds = {p["name"]: p["kind"] for p in main.PROVIDERS}
@@ -238,6 +238,35 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(r.json()["sources"], [])
             self.assertEqual(c.post("/ask", json={"q": "x", "provider": "grok"}).status_code, 400)
             self.assertEqual(c.post("/ask", json={"q": ""}).status_code, 400)
+
+    def test_gemini_retired_model_moves_to_next_name(self):
+        main = load_main({"GEMINI_API_KEY": "dummy-gemini_api_key"})
+        seen = []
+
+        async def handler(url, headers, json, data):
+            seen.append(json["model"])
+            if json["model"] == "gemini-3.8-flash":
+                return FakeResponse(404, {"error": "model not found"})
+            return FakeResponse(200, {"choices": [{"message": {"content": "gemini ok"}}]})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("hi", only="gemini"))
+        self.assertEqual(answer, "gemini ok")
+        self.assertEqual(seen, ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+
+    def test_400_retries_without_temperature(self):
+        main = load_main({"GEMINI_API_KEY": "dummy-gemini_api_key"})
+        seen = []
+
+        async def handler(url, headers, json, data):
+            seen.append("temperature" in json)
+            if "temperature" in json:
+                return FakeResponse(400, {"error": "temperature not supported"})
+            return FakeResponse(200, {"choices": [{"message": {"content": "no temp ok"}}]})
+
+        FakeClient.handler = handler
+        self.assertEqual(asyncio.run(main.llm_query("hi", only="gemini")), "no temp ok")
+        self.assertEqual(seen, [True, False])
 
     def test_status_reports_chain_names_only(self):
         main = load_main({"MIMO_API_KEY": "dummy-mimo_api_key", "GEMINI_API_KEY": "dummy-gemini_api_key"})
