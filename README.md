@@ -40,7 +40,7 @@ The Gatekeeper is the first autonomous agent unit in the NextXus Federation swar
 | GET | `/health` | Simple health check |
 | POST | `/sync` | Trigger vault pull from GitHub |
 | GET | `/query?q=term` | Full-text search of vault markdown files |
-| GET | `/ask?q=question` | LLM-powered Q&A using vault context |
+| GET, POST | `/ask` | LLM-powered Q&A using vault context. Guarded, see "/ask lockdown" below |
 | GET | `/files` | List all vault files |
 | GET | `/file/{path}` | Read a specific vault file |
 
@@ -65,7 +65,21 @@ The Gatekeeper is the first autonomous agent unit in the NextXus Federation swar
 | `DEEPSEEK_API_KEY` | No | DeepSeek key for /ask |
 | `GEMINI_API_KEY` | No | Gemini key for /ask (the free backstop) |
 | `DEEPAI_API_KEY` | No | DeepAI key for /ask (last resort; needs a DeepAI Pro subscription) |
+| `GATEKEEPER_ASK_KEY` | No | Shared key for server callers of /ask (header `X-Gatekeeper-Key`). Skips the per-IP limit |
+| `ASK_IP_LIMIT` / `ASK_IP_WINDOW_S` | No | Per-IP /ask allowance (default 20 per 3600 s) |
+| `ASK_ANON_DAILY_CAP` / `ASK_KEYED_DAILY_CAP` | No | Daily /ask caps per UTC day (default 200 anonymous, 1500 keyed) |
 | `RENDER_API_KEY` | No | Render API key for federation status checks |
+
+## /ask lockdown (2026-12-06)
+
+Roger approved this on 2026-12-06 at 11:06 AM CT. `/ask` (GET and POST) used to be open to anyone, so a stranger could spend the Federation's AI credit. Now (code in `app/ask_guard.py`):
+
+1. **Keyed**: header `X-Gatekeeper-Key` equal to `GATEKEEPER_ASK_KEY`. For servers. No per-IP limit.
+2. **GitHub Actions**: header `X-GitHub-Actions-Token: ${{ github.token }}`. The gatekeeper asks GitHub if the token belongs to a Keywebco repository. No secret to store. No per-IP limit.
+3. **Browser pages**: any request with an Origin or Referer must come from https://next-xus.net, .org, .info or .biz (with or without www). Anything else gets 403. A web page cannot hold a secret, so these calls get the per-IP limit.
+4. **Anonymous**: per-IP limit of 20 per hour, plus a global cap of 200 per UTC day.
+
+Over a limit gets 429 with Retry-After. `/status`, `/health` and the dashboard stay open. Limits live in memory and reset on restart. Not covered by this change: the vault-reading routes (`/query`, `/files`, `/file/...`) and `/sync`.
 
 ## Deployment
 
