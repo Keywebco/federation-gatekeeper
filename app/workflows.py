@@ -229,20 +229,22 @@ def run_sync_alert() -> dict:
 # Workflow 3: Federation Status
 # ---------------------------------------------------------------------------
 def run_federation_status() -> dict:
-    """Check health of all known Federation Render services."""
+    """Check health of known Federation services and public site copies."""
     start = time.monotonic()
 
-    # Known Federation endpoints
+    # The gatekeeper's own API stays on its live Render address.
+    # The eight former Render static sites were suspended 2026-12-06;
+    # these are the matching next-xus.net Pages copies (each returns 200).
     federation_services = [
         {"name": "federation-gatekeeper", "url": "https://federation-gatekeeper.onrender.com/health"},
-        {"name": "federation-app-vault", "url": "https://federation-app-vault.onrender.com"},
-        {"name": "nxs-emmy-board", "url": "https://nxs-emmy-board.onrender.com"},
-        {"name": "nxs-staging", "url": "https://nxs-staging.onrender.com"},
-        {"name": "nxs-federation-hub", "url": "https://nxs-federation-hub.onrender.com"},
-        {"name": "nxs-truth-gate-core", "url": "https://nxs-truth-gate-core.onrender.com"},
-        {"name": "nxs-ai-course-hub", "url": "https://nxs-ai-course-hub.onrender.com"},
-        {"name": "nxs-ai-minds-lab", "url": "https://nxs-ai-minds-lab.onrender.com"},
-        {"name": "nxs-unified-storefront", "url": "https://nxs-unified-storefront.onrender.com"},
+        {"name": "federation-app-vault", "url": "https://next-xus.net/"},
+        {"name": "nxs-emmy-board", "url": "https://next-xus.net/nextxus-emmy-board/"},
+        {"name": "nxs-staging", "url": "https://next-xus.net/nextxus-staging/"},
+        {"name": "nxs-federation-hub", "url": "https://next-xus.net/nextxus-federation-hub/"},
+        {"name": "nxs-truth-gate-core", "url": "https://next-xus.net/nextxus-truth-gate-core/"},
+        {"name": "nxs-ai-course-hub", "url": "https://next-xus.net/nextxus-ai-course-hub/"},
+        {"name": "nxs-ai-minds-lab", "url": "https://next-xus.net/nextxus-ai-minds-lab/"},
+        {"name": "nxs-unified-storefront", "url": "https://next-xus.net/nextxus-unified-storefront/"},
     ]
 
     results = []
