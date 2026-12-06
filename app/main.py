@@ -272,7 +272,7 @@ def vault_file_tree() -> list[str]:
 # LLM helper (four-provider chain, for /ask endpoint)
 # ---------------------------------------------------------------------------
 
-async def _call_one(provider: dict, system_prompt: str, user_content: str) -> str:
+async def _call_one(provider: dict, system_prompt: str, user_content: str, max_tokens: int = 1024) -> str:
     """One OpenAI-compatible chat-completions call."""
     async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_S) as client:
         resp = await client.post(
@@ -285,7 +285,7 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str) -> st
                     {"role": "user", "content": user_content},
                 ],
                 "temperature": 0.8,
-                "max_tokens": 1024,
+                "max_tokens": max_tokens,
             },
         )
         resp.raise_for_status()
@@ -319,7 +319,7 @@ async def _call_deepai(provider: dict, system_prompt: str, user_content: str) ->
         return text
 
 
-async def llm_query(prompt: str, context: str = "") -> str:
+async def llm_query(prompt: str, context: str = "", only: str = "", system: str = "", max_tokens: int = 1024) -> str:
     """Ask the four-provider chain.
 
     Providers are tried in order. Any failure (network error, non-200,
@@ -334,8 +334,17 @@ async def llm_query(prompt: str, context: str = "") -> str:
         "Obsidian vault. Answer questions about the vault contents concisely and accurately. "
         "If vault context is provided, use it to inform your answer."
     )
+    if system:
+        system_prompt = system
     user_content = f"Vault context:\n{context}\n\nQuestion: {prompt}" if context else prompt
     chain = build_providers()
+    if only:
+        # Federation advisor loop: the caller asks for one named provider so
+        # the advisor is a different model from the builder. No fallback to
+        # another provider, so the reply is never silently from the builder.
+        chain = [p for p in chain if p["name"] == only]
+        if not chain:
+            return f"(LLM provider not configured: {only})"
     if not chain:
         return "(LLM not configured)"
     last_err = None
@@ -344,7 +353,7 @@ async def llm_query(prompt: str, context: str = "") -> str:
             if provider["kind"] == "deepai":
                 text = await _call_deepai(provider, system_prompt, user_content)
             else:
-                text = await _call_one(provider, system_prompt, user_content)
+                text = await _call_one(provider, system_prompt, user_content, max_tokens)
             LAST_PROVIDER = provider["name"]
             return text
         except Exception as e:
@@ -443,6 +452,7 @@ async def query(
 @app.get("/ask")
 async def ask(
     q: str = Query(..., description="Question to ask about the vault"),
+    provider: str = Query("", description="Optional: one provider only (mimo, deepseek, gemini, deepai)"),
 ):
     """Ask a question about the vault using LLM + vault context."""
     # Search vault for context
@@ -452,12 +462,52 @@ async def ask(
         context_parts.append(f"## {r['file']}\n" + "\n".join(r["excerpts"]))
     context = "\n\n".join(context_parts)
 
-    answer = await llm_query(q, context)
+    answer = await llm_query(q, context, only=_provider_name(provider))
     return {
         "question": q,
         "answer": answer,
         "sources": [r["file"] for r in vault_results],
+        "provider": LAST_PROVIDER if not answer.startswith("(LLM ") else None,
     }
+
+
+ADVISOR_MAX_PROMPT = 60000
+
+
+def _provider_name(name: str) -> str:
+    name = (name or "").strip().lower()
+    if not name:
+        return ""
+    if name not in {p["name"] for p in PROVIDERS}:
+        raise HTTPException(status_code=400, detail="unknown provider")
+    return name
+
+
+@app.post("/ask")
+async def ask_post(request: Request):
+    """Federation advisor loop (Roger, 2026-12-06): one AI builds, a different
+    AI reviews. JSON body: {"q": "...", "provider": "gemini", "system": "...",
+    "raw": true, "max_tokens": 1500}. raw skips the vault search so no vault
+    text is added. provider pins one provider with no fallback. Grok is not
+    in the chain and cannot be chosen."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="JSON body required")
+    q = str(body.get("q") or "")
+    if not q or len(q) > ADVISOR_MAX_PROMPT:
+        raise HTTPException(status_code=400, detail="q is required and must be under 60000 characters")
+    system = str(body.get("system") or "")[:8000]
+    only = _provider_name(str(body.get("provider") or ""))
+    max_tokens = max(64, min(int(body.get("max_tokens") or 1024), 4000))
+    sources, context = [], ""
+    if not body.get("raw"):
+        vault_results = search_vault(q[:500], max_results=5)
+        context = "\n\n".join(f"## {r['file']}\n" + "\n".join(r["excerpts"]) for r in vault_results)
+        sources = [r["file"] for r in vault_results]
+    answer = await llm_query(q, context, only=only, system=system, max_tokens=max_tokens)
+    ok = not answer.startswith("(LLM ")
+    return {"answer": answer, "provider": (only or LAST_PROVIDER) if ok else None, "ok": ok, "sources": sources}
 
 
 @app.get("/files")
