@@ -185,6 +185,60 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(answer, "mimo answered")
         self.assertFalse(any("x.ai" in c["url"] for c in FakeClient.calls))
 
+    def test_pinned_provider_has_no_fallback(self):
+        # Advisor loop: provider="gemini" must call only Gemini, never MiMo.
+        main = load_main(DUMMY)
+
+        async def handler(url, headers, json, data):
+            if "generativelanguage" in url:
+                return FakeResponse(200, {"choices": [{"message": {"content": "gemini review"}}]})
+            return FakeResponse(200, {"choices": [{"message": {"content": "wrong provider"}}]})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("review this", only="gemini", system="advisor", max_tokens=1500))
+        self.assertEqual(answer, "gemini review")
+        self.assertEqual(len(FakeClient.calls), 1)
+        self.assertEqual(FakeClient.calls[0]["json"]["max_tokens"], 1500)
+        self.assertEqual(FakeClient.calls[0]["json"]["messages"][0]["content"], "advisor")
+
+    def test_pinned_provider_down_does_not_fall_back(self):
+        main = load_main(DUMMY)
+
+        async def handler(url, headers, json, data):
+            if "deepseek" in url:
+                return FakeResponse(500, {})
+            return FakeResponse(200, {"choices": [{"message": {"content": "wrong provider"}}]})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("review this", only="deepseek"))
+        self.assertTrue(answer.startswith("(LLM query failed:"))
+        self.assertEqual(len(FakeClient.calls), 1)
+
+    def test_pinned_provider_without_key(self):
+        main = load_main({"MIMO_API_KEY": "dummy-mimo_api_key"})
+        answer = asyncio.run(main.llm_query("x", only="gemini"))
+        self.assertEqual(answer, "(LLM provider not configured: gemini)")
+        self.assertEqual(FakeClient.calls, [])
+
+    def test_post_ask_raw_pinned(self):
+        from fastapi.testclient import TestClient
+        main = load_main(DUMMY)
+
+        async def handler(url, headers, json, data):
+            if "deepseek" in url:
+                return FakeResponse(200, {"choices": [{"message": {"content": "AGREE"}}]})
+            return FakeResponse(500, {})
+
+        FakeClient.handler = handler
+        with TestClient(main.app) as c:
+            r = c.post("/ask", json={"q": "diff", "provider": "deepseek", "raw": True, "system": "s"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["answer"], "AGREE")
+            self.assertEqual(r.json()["provider"], "deepseek")
+            self.assertEqual(r.json()["sources"], [])
+            self.assertEqual(c.post("/ask", json={"q": "x", "provider": "grok"}).status_code, 400)
+            self.assertEqual(c.post("/ask", json={"q": ""}).status_code, 400)
+
     def test_status_reports_chain_names_only(self):
         main = load_main({"MIMO_API_KEY": "dummy-mimo_api_key", "GEMINI_API_KEY": "dummy-gemini_api_key"})
         # /status is a plain async function returning a dict
