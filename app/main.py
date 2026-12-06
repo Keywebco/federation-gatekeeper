@@ -32,9 +32,11 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 # ---------------------------------------------------------------------------
 # LLM provider chain (for /ask endpoint)
 # ---------------------------------------------------------------------------
-# Order is fixed everywhere in the Federation: MiMo first (cheapest, works
-# well), then DeepSeek, then Gemini (the free backstop), then Grok, then
-# DeepAI last (old, weak model; no chat endpoint — see _call_deepai).
+# Order is fixed (Roger, Dec 5 2026): MiMo first (cheapest, works well),
+# then DeepSeek, then Gemini (the free backstop), then DeepAI last (old,
+# weak model; no chat endpoint — see _call_deepai). Grok was removed from
+# this service's chain on 2026-12-05 and is not called, even if an
+# XAI_API_KEY is still set in the environment.
 # A provider is skipped when its key is not set, so nothing changes at
 # runtime until keys are set. Keys are read from environment variables only.
 # There is NO Emergent default anywhere here: the old /ask path posted to an
@@ -43,7 +45,6 @@ PROVIDERS = [
     {"name": "mimo", "kind": "openai", "base": "https://api.xiaomimimo.com/v1", "path": "/chat/completions", "key": os.getenv("MIMO_API_KEY", ""), "model": "mimo-v2.6-flash"},
     {"name": "deepseek", "kind": "openai", "base": "https://api.deepseek.com/v1", "path": "/chat/completions", "key": os.getenv("DEEPSEEK_API_KEY", ""), "model": "deepseek-chat"},
     {"name": "gemini", "kind": "openai", "base": "https://generativelanguage.googleapis.com/v1beta/openai", "path": "/chat/completions", "key": os.getenv("GEMINI_API_KEY", ""), "model": "gemini-2.5-pro"},
-    {"name": "grok", "kind": "openai", "base": "https://api.x.ai/v1", "path": "/chat/completions", "key": os.getenv("XAI_API_KEY", ""), "model": "grok-4.7"},
     # DeepAI is the one provider that is NOT OpenAI-compatible: its text API
     # takes form-data with a `text` field, an `api-key` header, and answers
     # {"output": "..."}. Handled by _call_deepai below, not by _call_one.
@@ -268,7 +269,7 @@ def vault_file_tree() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# LLM helper (five-provider chain, for /ask endpoint)
+# LLM helper (four-provider chain, for /ask endpoint)
 # ---------------------------------------------------------------------------
 
 async def _call_one(provider: dict, system_prompt: str, user_content: str) -> str:
@@ -319,12 +320,12 @@ async def _call_deepai(provider: dict, system_prompt: str, user_content: str) ->
 
 
 async def llm_query(prompt: str, context: str = "") -> str:
-    """Ask the five-provider chain.
+    """Ask the four-provider chain.
 
     Providers are tried in order. Any failure (network error, non-200,
     empty reply, timeout) moves on to the next one, so a caller only sees
     a failure when EVERY provider is down. Order: MiMo, DeepSeek, Gemini,
-    Grok, DeepAI. The last provider that answered is recorded in
+    DeepAI. The last provider that answered is recorded in
     LAST_PROVIDER for health checks.
     """
     global LAST_PROVIDER

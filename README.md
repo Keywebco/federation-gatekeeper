@@ -1,6 +1,8 @@
 > Note added 2026-11-20. Per Roger 2026-11-20: Federation stack is GitHub + Google Drive + repositories + Immutable HumanCodex. Emergent is not used. Mentions of Emergent as a Federation platform or backend in the original text are legacy wording and were not erased. Sites that still appear to be served from Emergent infrastructure need a move to GitHub Pages.
 
-> Note added 2026-12-02. The /ask path no longer posts to Emergent at all: it now uses the five-provider chain (MiMo, DeepSeek, Gemini, Grok, DeepAI) in app/main.py, and no Emergent host is referenced in the code or in render.yaml. The old API_KEY / API_BASE (Emergent) settings were removed.
+> Note added 2026-12-02. The /ask path no longer posts to Emergent at all, and no Emergent host is referenced in the code or in render.yaml. The old API_KEY / API_BASE (Emergent) settings were removed.
+
+> Note added 2026-12-05. Per Roger, Dec 5 2026: Grok was removed from the Gatekeeper chain. The /ask path now uses the four-provider chain MiMo, DeepSeek, Gemini, DeepAI only, in that order. XAI_API_KEY is no longer read or declared.
 
 # Federation Gatekeeper v2.0
 
@@ -62,7 +64,6 @@ The Gatekeeper is the first autonomous agent unit in the NextXus Federation swar
 | `MIMO_API_KEY` | No | MiMo key for /ask (first in the chain; cheapest) |
 | `DEEPSEEK_API_KEY` | No | DeepSeek key for /ask |
 | `GEMINI_API_KEY` | No | Gemini key for /ask (the free backstop) |
-| `XAI_API_KEY` | No | Grok key for /ask |
 | `DEEPAI_API_KEY` | No | DeepAI key for /ask (last resort; needs a DeepAI Pro subscription) |
 | `RENDER_API_KEY` | No | Render API key for federation status checks |
 

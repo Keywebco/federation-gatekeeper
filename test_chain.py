@@ -1,4 +1,4 @@
-"""Gatekeeper five-provider chain — smoke tests.
+"""Gatekeeper four-provider chain — smoke tests.
 
 No real keys, no real network: httpx is faked. Run with:
     python3 test_chain.py
@@ -15,7 +15,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-CHAIN_KEYS = ["MIMO_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "DEEPAI_API_KEY"]
+CHAIN_KEYS = ["MIMO_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "DEEPAI_API_KEY"]
 DUMMY = {k: "dummy-" + k.lower() for k in CHAIN_KEYS}
 
 
@@ -84,18 +84,17 @@ class ChainTests(unittest.TestCase):
     def test_provider_table_order_and_models(self):
         main = load_main(DUMMY)
         names = [p["name"] for p in main.PROVIDERS]
-        self.assertEqual(names, ["mimo", "deepseek", "gemini", "grok", "deepai"])
+        self.assertEqual(names, ["mimo", "deepseek", "gemini", "deepai"])
         models = {p["name"]: p["model"] for p in main.PROVIDERS}
         self.assertEqual(models, {
             "mimo": "mimo-v2.6-flash",
             "deepseek": "deepseek-chat",
             "gemini": "gemini-2.5-pro",
-            "grok": "grok-4.7",
             "deepai": "text-generator",
         })
         kinds = {p["name"]: p["kind"] for p in main.PROVIDERS}
         self.assertEqual(kinds["deepai"], "deepai")
-        self.assertTrue(all(kinds[n] == "openai" for n in names[:4]))
+        self.assertTrue(all(kinds[n] == "openai" for n in names[:3]))
         # chain order is the configured order when all keys are set
         self.assertEqual([p["name"] for p in main.build_providers()], names)
 
@@ -164,7 +163,27 @@ class ChainTests(unittest.TestCase):
         FakeClient.handler = handler
         answer = asyncio.run(main.llm_query("hello"))
         self.assertTrue(answer.startswith("(LLM query failed:"))
-        self.assertEqual(len(FakeClient.calls), 5)
+        self.assertEqual(len(FakeClient.calls), 4)
+
+    def test_leftover_xai_key_is_ignored(self):
+        # A leftover XAI_API_KEY must not add a Grok leg or call api.x.ai.
+        main = load_main({**DUMMY, "XAI_API_KEY": "dummy-xai_api_key"})
+        names = [p["name"] for p in main.PROVIDERS]
+        self.assertEqual(names, ["mimo", "deepseek", "gemini", "deepai"])
+        self.assertNotIn("grok", names)
+        src = Path(main.__file__).read_text()
+        self.assertNotIn("api.x.ai", src)
+        self.assertNotIn('os.getenv("XAI_API_KEY"', src)
+
+        async def handler(url, headers, json, data):
+            if "xiaomimimo" in url:
+                return FakeResponse(200, {"choices": [{"message": {"content": "mimo answered"}}]})
+            return FakeResponse(500, {})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("hello"))
+        self.assertEqual(answer, "mimo answered")
+        self.assertFalse(any("x.ai" in c["url"] for c in FakeClient.calls))
 
     def test_status_reports_chain_names_only(self):
         main = load_main({"MIMO_API_KEY": "dummy-mimo_api_key", "GEMINI_API_KEY": "dummy-gemini_api_key"})
