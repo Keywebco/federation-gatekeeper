@@ -22,6 +22,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from dotenv import load_dotenv
 
+from app.ask_guard import guard_ask, summary as ask_guard_summary
+
 load_dotenv()
 
 # ---------------------------------------------------------------------------
@@ -432,6 +434,7 @@ async def status():
             "providers": [p["name"] for p in build_providers()],
             "last_provider": LAST_PROVIDER,
         },
+        "ask_protection": ask_guard_summary(),
         "federation": "NextXus",
         "node_type": "gatekeeper",
     }
@@ -474,10 +477,12 @@ async def query(
 
 @app.get("/ask")
 async def ask(
+    request: Request,
     q: str = Query(..., description="Question to ask about the vault"),
     provider: str = Query("", description="Optional: one provider only (mimo, deepseek, gemini, deepai)"),
 ):
     """Ask a question about the vault using LLM + vault context."""
+    await guard_ask(request)  # 403 / 429 before any AI credit is spent
     # Search vault for context
     vault_results = search_vault(q, max_results=5)
     context_parts = []
@@ -513,6 +518,7 @@ async def ask_post(request: Request):
     "raw": true, "max_tokens": 1500}. raw skips the vault search so no vault
     text is added. provider pins one provider with no fallback. Grok is not
     in the chain and cannot be chosen."""
+    await guard_ask(request)  # 403 / 429 before any AI credit is spent
     try:
         body = await request.json()
     except Exception:
