@@ -45,7 +45,15 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 # There is NO Emergent default anywhere here: the old /ask path posted to an
 # Emergent host. That default is gone.
 PROVIDERS = [
-    {"name": "mimo", "kind": "openai", "base": "https://api.xiaomimimo.com/v1", "path": "/chat/completions", "key": os.getenv("MIMO_API_KEY", ""), "model": "mimo-v2.6-flash"},
+    {"name": "mimo", "kind": "openai", "base": "https://api.xiaomimimo.com/v1", "path": "/chat/completions", "key": os.getenv("MIMO_API_KEY", ""), "model": "mimo-v2.6-flash",
+     # MiMo v2.6 models think by default, and the hidden reasoning is counted
+     # inside max_tokens. With a 1024 budget the reasoning used it all and
+     # content came back empty ("mimo empty reply", HTTP 200, finish_reason
+     # "length"). Verified 2026-12-10 against api.xiaomimimo.com with the
+     # blog writer prompt: thinking default + 1024 tokens -> empty 3 of 3;
+     # thinking disabled + 1024 tokens -> a full post 3 of 3. Set
+     # MIMO_THINKING=enabled to turn deep thinking back on.
+     "extra": ({} if os.getenv("MIMO_THINKING", "").strip().lower() == "enabled" else {"thinking": {"type": "disabled"}})},
     {"name": "deepseek", "kind": "openai", "base": "https://api.deepseek.com/v1", "path": "/chat/completions", "key": os.getenv("DEEPSEEK_API_KEY", ""), "model": "deepseek-chat"},
     {"name": "gemini", "kind": "openai", "base": "https://generativelanguage.googleapis.com/v1beta/openai", "path": "/chat/completions", "key": os.getenv("GEMINI_API_KEY", ""), "model": "gemini-3.8-flash",
      # Tried in order. On a 429 (quota), 5xx, 404 (model gone), 400 or an
@@ -336,6 +344,9 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
                 }
                 if with_temp:
                     payload["temperature"] = 0.8
+                    # Provider-specific options (MiMo: thinking off). Dropped
+                    # on the 400 retry in case the provider rejects them.
+                    payload.update(provider.get("extra") or {})
                 resp = await client.post(
                     f"{provider['base']}{provider['path']}",
                     headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"},

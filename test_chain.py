@@ -381,6 +381,29 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(r.json()["provider"], "gemini")
             self.assertEqual(r.json()["model"], "gemini-3.5-flash-lite")
 
+    def test_mimo_thinking_is_disabled_and_dropped_on_400(self):
+        main = load_main({"MIMO_API_KEY": "dummy-mimo_api_key"})
+
+        async def handler(url, headers, json, data):
+            if "thinking" in json:
+                return FakeResponse(400, {})
+            return FakeResponse(200, {"choices": [{"message": {"content": "ok"}}]})
+
+        FakeClient.handler = handler
+        FakeClient.calls = []
+        self.assertEqual(asyncio.run(main.llm_query("x", only="mimo")), "ok")
+        self.assertEqual(FakeClient.calls[0]["json"]["thinking"], {"type": "disabled"})
+        self.assertNotIn("thinking", FakeClient.calls[-1]["json"])
+        self.assertNotIn("thinking", str(main.PROVIDERS[1:]))
+
+    def test_mimo_thinking_can_be_re_enabled(self):
+        os.environ["MIMO_THINKING"] = "enabled"
+        try:
+            main = load_main({"MIMO_API_KEY": "dummy-mimo_api_key"})
+        finally:
+            os.environ.pop("MIMO_THINKING", None)
+        self.assertEqual(main.PROVIDERS[0]["extra"], {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
