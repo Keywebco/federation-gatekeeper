@@ -2,6 +2,10 @@
 
 > Note added 2026-12-02. The /ask path no longer posts to Emergent at all, and no Emergent host is referenced in the code or in render.yaml. The old API_KEY / API_BASE (Emergent) settings were removed.
 
+> Note added 2026-12-10 (free-first). Per Roger via Pontus: the default /ask chain now routes by difficulty. Easy tasks (the default) try OpenRouter FREE models first (`:free` ids only, never MiMo/Xiaomi or Grok), then MiMo (thinking off), DeepSeek, Gemini. Hard tasks (`difficulty=hard`, a prompt over 12,000 characters, or max_tokens over 2,500) try MiMo, DeepSeek, Gemini, then OpenRouter free last. Any OpenRouter failure (429 daily free cap, 402, 403, 5xx, empty reply) moves straight on to the next provider and never fails closed; after a 429/402/403 the default chain skips OpenRouter for 15 minutes, and it uses at most `OPENROUTER_DEFAULT_DAILY_CAP` (default 600) free requests a day so pinned fact checks keep the rest of the 1,000. A caller that pins `provider=mimo` (the blog writer) or `provider=openrouter` (the fact checker) never falls back. `/ask` replies now include `model` and `cost_usd`. DeepSeek is unchanged.
+
+> Note added 2026-12-10 (later). Per Roger, Dec 10 2026 ("Openrouter API added"): an `openrouter` provider was added as a second fact checker. It uses FREE OpenRouter models only (ids ending in `:free`; default nvidia/nemotron-3-ultra-550b-a55b:free, google/gemma-4-31b-it:free, meta/muse-ember-1.1:free), falls through them on 429, 5xx, 404 or an empty reply, and answers only when a caller pins `provider=openrouter`. It never uses MiMo/Xiaomi or Grok/xAI models.
+
 > Note added 2026-12-10. Per Roger, Dec 10 2026: DeepAI was removed from the chain because its text API was retired, and Gemini now falls through its lighter flash-lite models on a 429, 5xx or empty reply. The chain is MiMo, DeepSeek, Gemini. Error messages now name the HTTP status or error class, and /status shows each provider's last error status.
 
 > Note added 2026-12-05. Per Roger, Dec 5 2026: Grok was removed from the Gatekeeper chain. The /ask path now uses the four-provider chain MiMo, DeepSeek, Gemini, DeepAI only, in that order. XAI_API_KEY is no longer read or declared.
@@ -67,6 +71,8 @@ The Gatekeeper is the first autonomous agent unit in the NextXus Federation swar
 | `DEEPSEEK_API_KEY` | No | DeepSeek key for /ask |
 | `GEMINI_API_KEY` | No | Gemini key for /ask (the free backstop) |
 | `GEMINI_MODELS` | No | Comma list of Gemini models, tried in order (default gemini-3.8-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-2.5-flash-lite) |
+| `OPENROUTER_API_KEY` | No | OpenRouter key for the pinned, free-models-only `openrouter` provider |
+| `OPENROUTER_MODELS` | No | Comma list of OpenRouter model ids (free `:free` ids only; others are dropped) |
 | `GATEKEEPER_ASK_KEY` | No | Shared key for server callers of /ask (header `X-Gatekeeper-Key`). Skips the per-IP limit |
 | `ASK_IP_LIMIT` / `ASK_IP_WINDOW_S` | No | Per-IP /ask allowance (default 20 per 3600 s) |
 | `ASK_ANON_DAILY_CAP` / `ASK_KEYED_DAILY_CAP` | No | Daily /ask caps per UTC day (default 200 anonymous, 1500 keyed) |

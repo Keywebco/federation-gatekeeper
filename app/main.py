@@ -45,7 +45,15 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 # There is NO Emergent default anywhere here: the old /ask path posted to an
 # Emergent host. That default is gone.
 PROVIDERS = [
-    {"name": "mimo", "kind": "openai", "base": "https://api.xiaomimimo.com/v1", "path": "/chat/completions", "key": os.getenv("MIMO_API_KEY", ""), "model": "mimo-v2.6-flash"},
+    {"name": "mimo", "kind": "openai", "base": "https://api.xiaomimimo.com/v1", "path": "/chat/completions", "key": os.getenv("MIMO_API_KEY", ""), "model": "mimo-v2.6-flash",
+     # MiMo v2.6 models think by default, and the hidden reasoning is counted
+     # inside max_tokens. With a 1024 budget the reasoning used it all and
+     # content came back empty ("mimo empty reply", HTTP 200, finish_reason
+     # "length"). Verified 2026-12-10 against api.xiaomimimo.com with the
+     # blog writer prompt: thinking default + 1024 tokens -> empty 3 of 3;
+     # thinking disabled + 1024 tokens -> a full post 3 of 3. Set
+     # MIMO_THINKING=enabled to turn deep thinking back on.
+     "extra": ({} if os.getenv("MIMO_THINKING", "").strip().lower() == "enabled" else {"thinking": {"type": "disabled"}})},
     {"name": "deepseek", "kind": "openai", "base": "https://api.deepseek.com/v1", "path": "/chat/completions", "key": os.getenv("DEEPSEEK_API_KEY", ""), "model": "deepseek-chat"},
     {"name": "gemini", "kind": "openai", "base": "https://generativelanguage.googleapis.com/v1beta/openai", "path": "/chat/completions", "key": os.getenv("GEMINI_API_KEY", ""), "model": "gemini-3.8-flash",
      # Tried in order. On a 429 (quota), 5xx, 404 (model gone), 400 or an
@@ -55,7 +63,55 @@ PROVIDERS = [
      # ai.google.dev/gemini-api/docs/deprecations (checked 2026-12-10);
      # gemini-2.5-pro was retired by Google (404s by 2026-12-06).
      "models": [m.strip() for m in os.getenv("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite").split(",") if m.strip()]},
+    # OpenRouter (added 2026-12-10, Roger: "Openrouter API added"): a second fact
+    # checker from different model families. FREE models only: every model id
+    # must end in ":free" (openrouter_model_ok, enforced again at call time), so
+    # nothing here can bill. It is never MiMo/Xiaomi (the blog writer) or Grok/xAI.
+    # Free-first (Roger via Pontus, Dec 10): in the DEFAULT chain, easy tasks try
+    # OpenRouter's free models first and spend $0; hard tasks (see
+    # task_is_hard) try MiMo and DeepSeek first and OpenRouter free last. A
+    # caller can still pin provider=openrouter (the fact checker does). Free
+    # models are capped (about 1,000 requests a day with $10 of credit, 50
+    # without; a 429 comes back when it is used up), so the default chain uses
+    # at most OPENROUTER_DEFAULT_DAILY_CAP (default 600) a day and leaves the
+    # rest for pinned fact checks, and it skips OpenRouter for 15 minutes after
+    # a 429. Any OpenRouter failure moves on to MiMo, DeepSeek, Gemini: the
+    # chain never fails closed because OpenRouter is out.
+    # Model list checked against openrouter.ai/api/v1/models on 2026-12-10;
+    # different families, tried in order on 429 / 5xx / 404 / empty reply.
+    {"name": "openrouter", "kind": "openai", "base": "https://openrouter.ai/api/v1", "path": "/chat/completions",
+     "key": os.getenv("OPENROUTER_API_KEY", ""), "free_first": True, "free_only": True,
+     # reasoning off (free models are reasoning models); usage.cost reports the spend
+     "extra": {"reasoning": {"enabled": False}, "usage": {"include": True}},
+     "extra_headers": {"HTTP-Referer": "https://next-xus.net", "X-Title": "Federation Gatekeeper"},
+     "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+     "models": []},
 ]
+
+# Words that must never appear in an OpenRouter model id: the writer (MiMo /
+# Xiaomi) and Grok / xAI.
+OPENROUTER_FORBIDDEN = ("mimo", "xiaomi", "grok", "x-ai", "xai")
+OPENROUTER_DEFAULT_MODELS = "nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,meta/muse-ember-1.1:free"
+
+
+def openrouter_model_ok(model: str) -> bool:
+    """True only for a free model id (ends in ':free') that is not MiMo/Xiaomi or Grok/xAI."""
+    m = (model or "").strip().lower()
+    return bool(m) and m.endswith(":free") and not any(bad in m for bad in OPENROUTER_FORBIDDEN)
+
+
+def _openrouter_models() -> list:
+    names = [m.strip() for m in os.getenv("OPENROUTER_MODELS", OPENROUTER_DEFAULT_MODELS).split(",") if m.strip()]
+    return [m for m in names if openrouter_model_ok(m)]
+
+
+for _p in PROVIDERS:
+    if _p["name"] == "openrouter":
+        _p["models"] = _openrouter_models()
+        if _p["models"]:
+            _p["model"] = _p["models"][0]
+        else:
+            _p["key"] = ""  # no safe model configured: provider disabled
 
 PROVIDER_TIMEOUT_S = float(os.getenv("PROVIDER_TIMEOUT_S", "70"))
 
@@ -325,6 +381,8 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
     async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_S) as client:
         for idx, model in enumerate(models):
             more = idx < len(models) - 1
+            if provider.get("free_only") and not openrouter_model_ok(model):
+                raise ValueError("refusing a non-free or forbidden OpenRouter model")
             for with_temp in (True, False):
                 payload = {
                     "model": model,
@@ -336,9 +394,13 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
                 }
                 if with_temp:
                     payload["temperature"] = 0.8
+                    # Provider-specific options (MiMo: thinking off). Dropped
+                    # on the 400 retry in case the provider rejects them.
+                    payload.update(provider.get("extra") or {})
                 resp = await client.post(
                     f"{provider['base']}{provider['path']}",
-                    headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"},
+                    headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json",
+                             **(provider.get("extra_headers") or {})},
                     json=payload,
                 )
                 try:
@@ -354,6 +416,9 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
                     raise
                 data = resp.json()
                 text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                cost = (data.get("usage") or {}).get("cost")
+                if cost is not None:
+                    LAST_COST[provider["name"]] = cost
                 if not text.strip():
                     last_exc = ValueError("empty reply")
                     if more:
@@ -365,16 +430,54 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
     raise last_exc or ValueError("no model answered")
 
 
-async def llm_query(prompt: str, context: str = "", only: str = "", system: str = "", max_tokens: int = 1024) -> str:
-    """Ask the three-provider chain.
+# ---- free-first routing helpers -------------------------------------------
+OR_DEFAULT_DAILY_CAP = int(os.getenv("OPENROUTER_DEFAULT_DAILY_CAP", "600"))
+OR_COOLDOWN_S = 15 * 60
+OR_USAGE = {"day": "", "default_calls": 0, "cooldown_until": 0.0}
+LAST_COST = {}  # provider name -> usage.cost of the last reply (OpenRouter reports it; free models report 0)
+HARD_PROMPT_CHARS = int(os.getenv("HARD_PROMPT_CHARS", "12000"))
+HARD_MAX_TOKENS = int(os.getenv("HARD_MAX_TOKENS", "2500"))
+
+
+def task_is_hard(prompt: str, system: str, max_tokens: int, difficulty: str = "") -> bool:
+    """Route by difficulty. An explicit difficulty wins; otherwise a task is hard
+    when it is long or asks for a long answer. Easy tasks go to free models first."""
+    d = (difficulty or "").strip().lower()
+    if d in ("hard", "complex", "high"):
+        return True
+    if d in ("easy", "simple", "low"):
+        return False
+    return len(prompt or "") + len(system or "") > HARD_PROMPT_CHARS or int(max_tokens or 0) > HARD_MAX_TOKENS
+
+
+def _or_default_allowed() -> bool:
+    now = time.time()
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if OR_USAGE["day"] != day:
+        OR_USAGE.update(day=day, default_calls=0, cooldown_until=0.0)
+    return OR_USAGE["default_calls"] < OR_DEFAULT_DAILY_CAP and now >= OR_USAGE["cooldown_until"]
+
+
+def default_chain(hard: bool) -> list:
+    """Providers for an unpinned call. Easy: free OpenRouter first, then MiMo,
+    DeepSeek, Gemini. Hard: MiMo, DeepSeek, Gemini, then free OpenRouter last."""
+    live = build_providers()
+    free = [p for p in live if p.get("free_first") and _or_default_allowed()]
+    rest = [p for p in live if not p.get("free_first")]
+    return rest + free if hard else free + rest
+
+
+async def llm_query(prompt: str, context: str = "", only: str = "", system: str = "", max_tokens: int = 1024, difficulty: str = "") -> str:
+    """Ask the provider chain (easy: OpenRouter free, MiMo, DeepSeek, Gemini; hard: MiMo, DeepSeek, Gemini, OpenRouter free).
 
     Providers are tried in order. Any failure (network error, non-200,
     empty reply, timeout) moves on to the next one, so a caller only sees
-    a failure when EVERY provider is down. Order: MiMo, DeepSeek, Gemini.
+    a failure when EVERY provider is down.
     The last provider that answered is recorded in
     LAST_PROVIDER for health checks.
     """
     global LAST_PROVIDER
+    LAST_COST.clear()
     system_prompt = (
         "You are the Federation Gatekeeper, an AI assistant for the NextXus Federation's "
         "Obsidian vault. Answer questions about the vault contents concisely and accurately. "
@@ -383,8 +486,9 @@ async def llm_query(prompt: str, context: str = "", only: str = "", system: str 
     if system:
         system_prompt = system
     user_content = f"Vault context:\n{context}\n\nQuestion: {prompt}" if context else prompt
-    chain = build_providers()
+    chain = default_chain(task_is_hard(prompt, system_prompt if system else "", max_tokens, difficulty))
     if only:
+        chain = build_providers()
         # Federation advisor loop: the caller asks for one named provider so
         # the advisor is a different model from the builder. No fallback to
         # another provider, so the reply is never silently from the builder.
@@ -398,8 +502,12 @@ async def llm_query(prompt: str, context: str = "", only: str = "", system: str 
         try:
             text = await _call_one(provider, system_prompt, user_content, max_tokens)
             LAST_PROVIDER = provider["name"]
+            if provider.get("free_first") and not only:
+                OR_USAGE["default_calls"] += 1
             return text
         except Exception as e:
+            if provider.get("free_first") and not only and isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (402, 403, 429):
+                OR_USAGE["cooldown_until"] = time.time() + OR_COOLDOWN_S  # daily cap or credit: stop trying for a while
             PROVIDER_FAILS[provider["name"]] = PROVIDER_FAILS.get(provider["name"], 0) + 1
             if not isinstance(e, httpx.HTTPStatusError):
                 _record_error(provider["name"], e)
@@ -500,7 +608,8 @@ async def query(
 async def ask(
     request: Request,
     q: str = Query(..., description="Question to ask about the vault"),
-    provider: str = Query("", description="Optional: one provider only (mimo, deepseek, gemini)"),
+    provider: str = Query("", description="Optional: one provider only (mimo, deepseek, gemini, openrouter)"),
+    difficulty: str = Query("", description="Optional: easy (free models first) or hard (MiMo/DeepSeek first). Default: guessed from prompt length"),
 ):
     """Ask a question about the vault using LLM + vault context."""
     await guard_ask(request)  # 403 / 429 before any AI credit is spent
@@ -511,12 +620,14 @@ async def ask(
         context_parts.append(f"## {r['file']}\n" + "\n".join(r["excerpts"]))
     context = "\n\n".join(context_parts)
 
-    answer = await llm_query(q, context, only=_provider_name(provider))
+    answer = await llm_query(q, context, only=_provider_name(provider), difficulty=difficulty)
     return {
         "question": q,
         "answer": answer,
         "sources": [r["file"] for r in vault_results],
         "provider": LAST_PROVIDER if not answer.startswith("(LLM ") else None,
+        "model": (PROVIDER_STATE.get(LAST_PROVIDER or "", {}) or {}).get("last_model") if not answer.startswith("(LLM ") else None,
+        "cost_usd": LAST_COST.get(LAST_PROVIDER) if not answer.startswith("(LLM ") else None,
     }
 
 
@@ -555,11 +666,12 @@ async def ask_post(request: Request):
         vault_results = search_vault(q[:500], max_results=5)
         context = "\n\n".join(f"## {r['file']}\n" + "\n".join(r["excerpts"]) for r in vault_results)
         sources = [r["file"] for r in vault_results]
-    answer = await llm_query(q, context, only=only, system=system, max_tokens=max_tokens)
+    answer = await llm_query(q, context, only=only, system=system, max_tokens=max_tokens, difficulty=str(body.get("difficulty") or ""))
     ok = not answer.startswith("(LLM ")
     served = (only or LAST_PROVIDER) if ok else None
     model = (PROVIDER_STATE.get(served or "", {}) or {}).get("last_model") if served else None
-    return {"answer": answer, "provider": served, "ok": ok, "sources": sources, "model": model}
+    return {"answer": answer, "provider": served, "ok": ok, "sources": sources, "model": model,
+            "cost_usd": LAST_COST.get(served) if served else None}
 
 
 @app.get("/files")
