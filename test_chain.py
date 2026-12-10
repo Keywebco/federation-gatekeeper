@@ -447,19 +447,124 @@ class ChainTests(unittest.TestCase):
             asyncio.run(main._call_one(p, "sys", "user"))
         self.assertEqual(FakeClient.calls, [])
 
-    def test_openrouter_not_in_unpinned_chain(self):
+    def _ok(self, text):
+        return FakeResponse(200, {"choices": [{"message": {"content": text}}], "usage": {"cost": 0}})
+
+    def test_default_chain_easy_task_goes_to_free_openrouter_first(self):
+        main = load_main({**DUMMY, **self.OR})
+        self.assertEqual([p["name"] for p in main.default_chain(False)], ["openrouter", "mimo", "deepseek", "gemini"])
+
+        async def handler(url, headers, json, data):
+            if "openrouter" in url:
+                return self._ok("free answer")
+            return FakeResponse(500, {})
+
+        FakeClient.handler = handler
+        FakeClient.calls = []
+        self.assertEqual(asyncio.run(main.llm_query("hello")), "free answer")
+        self.assertEqual(main.LAST_PROVIDER, "openrouter")
+        self.assertTrue(FakeClient.calls[0]["json"]["model"].endswith(":free"))
+        self.assertEqual(main.LAST_COST.get("openrouter"), 0)
+        self.assertEqual(len(FakeClient.calls), 1)  # nothing paid was touched
+
+    def test_default_chain_hard_task_keeps_openrouter_last(self):
+        main = load_main({**DUMMY, **self.OR})
+        self.assertEqual([p["name"] for p in main.default_chain(True)], ["mimo", "deepseek", "gemini", "openrouter"])
+        self.assertTrue(main.task_is_hard("x" * 13000, "", 1024))
+        self.assertTrue(main.task_is_hard("hi", "", 4000))
+        self.assertTrue(main.task_is_hard("hi", "", 1024, "hard"))
+        self.assertFalse(main.task_is_hard("x" * 13000, "", 4000, "easy"))
+        self.assertFalse(main.task_is_hard("hi", "", 1024))
+
+        async def handler(url, headers, json, data):
+            if "xiaomimimo" in url:
+                return self._ok("mimo answer")
+            return FakeResponse(500, {})
+
+        FakeClient.handler = handler
+        FakeClient.calls = []
+        self.assertEqual(asyncio.run(main.llm_query("hi", difficulty="hard")), "mimo answer")
+        self.assertEqual(main.LAST_PROVIDER, "mimo")
+        self.assertFalse(any("openrouter" in c["url"] for c in FakeClient.calls))
+
+    def test_openrouter_429_after_last_free_model_moves_on_to_mimo_deepseek_gemini(self):
         main = load_main({**DUMMY, **self.OR})
 
         async def handler(url, headers, json, data):
             if "openrouter" in url:
-                return FakeResponse(200, {"choices": [{"message": {"content": "wrong: openrouter"}}]})
+                return FakeResponse(429, {})          # daily free cap used up on every free model
+            if "xiaomimimo" in url:
+                return FakeResponse(500, {})
+            if "deepseek" in url:
+                return FakeResponse(402, {})
+            return self._ok("gemini saved it")
+
+        FakeClient.handler = handler
+        FakeClient.calls = []
+        self.assertEqual(asyncio.run(main.llm_query("hello")), "gemini saved it")
+        self.assertEqual(main.LAST_PROVIDER, "gemini")
+        order = []
+        for c in FakeClient.calls:
+            n = "openrouter" if "openrouter" in c["url"] else "mimo" if "xiaomimimo" in c["url"] else "deepseek" if "deepseek" in c["url"] else "gemini"
+            if not order or order[-1] != n:
+                order.append(n)
+        self.assertEqual(order, ["openrouter", "mimo", "deepseek", "gemini"])
+        # every free model was tried before moving on, and only free ones
+        ormodels = [c["json"]["model"] for c in FakeClient.calls if "openrouter" in c["url"]]
+        self.assertEqual(len(ormodels), 3)
+        self.assertTrue(all(m.endswith(":free") for m in ormodels))
+        # a 429 starts a cooldown so the next default call does not wait on OpenRouter
+        self.assertNotIn("openrouter", [p["name"] for p in main.default_chain(False)])
+
+    def test_openrouter_402_403_and_empty_replies_never_fail_closed(self):
+        for status in (402, 403, 500):
+            main = load_main({**DUMMY, **self.OR})
+
+            async def handler(url, headers, json, data, status=status):
+                if "openrouter" in url:
+                    return FakeResponse(status, {})
+                if "xiaomimimo" in url:
+                    return self._ok("mimo ok")
+                return FakeResponse(500, {})
+
+            FakeClient.handler = handler
+            self.assertEqual(asyncio.run(main.llm_query("hello")), "mimo ok")
+        main = load_main({**DUMMY, **self.OR})
+
+        async def empty(url, headers, json, data):
+            if "openrouter" in url:
+                return FakeResponse(200, {"choices": [{"finish_reason": "length", "message": {"content": "", "reasoning": "hmm"}}]})
+            return self._ok("mimo ok")
+
+        FakeClient.handler = empty
+        self.assertEqual(asyncio.run(main.llm_query("hello")), "mimo ok")
+
+    def test_openrouter_default_daily_cap_keeps_free_quota_for_fact_checks(self):
+        main = load_main({**DUMMY, **self.OR})
+        main.OR_USAGE.update(day=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%d"),
+                             default_calls=main.OR_DEFAULT_DAILY_CAP, cooldown_until=0.0)
+        self.assertNotIn("openrouter", [p["name"] for p in main.default_chain(False)])
+
+        async def handler(url, headers, json, data):
+            return self._ok("pinned check ok") if "openrouter" in url else FakeResponse(500, {})
+
+        FakeClient.handler = handler
+        # a pinned fact check is still allowed after the default chain stopped using it
+        self.assertEqual(asyncio.run(main.llm_query("check", only="openrouter")), "pinned check ok")
+
+    def test_openrouter_never_receives_mimo_or_grok_and_pinned_mimo_never_uses_it(self):
+        main = load_main({**DUMMY, **self.OR})
+
+        async def handler(url, headers, json, data):
+            if "xiaomimimo" in url:
+                return self._ok("mimo writer text")
             return FakeResponse(500, {})
 
         FakeClient.handler = handler
-        answer = asyncio.run(main.llm_query("hello"))
-        self.assertTrue(answer.startswith("(LLM query failed:"))
-        self.assertFalse(any("openrouter" in c["url"] for c in FakeClient.calls))
-        self.assertIn("openrouter", asyncio.run(main.status())["llm"]["providers"])
+        FakeClient.calls = []
+        self.assertEqual(asyncio.run(main.llm_query("write", only="mimo", max_tokens=4000)), "mimo writer text")
+        self.assertEqual(len(FakeClient.calls), 1)
+        self.assertNotIn("openrouter", FakeClient.calls[0]["url"])
 
     def test_openrouter_pinned_call_shape(self):
         main = load_main(self.OR)
