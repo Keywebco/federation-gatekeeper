@@ -1,4 +1,4 @@
-"""Gatekeeper four-provider chain — smoke tests.
+"""Gatekeeper three-provider chain — smoke tests.
 
 No real keys, no real network: httpx is faked. Run with:
     python3 test_chain.py
@@ -15,8 +15,8 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-CHAIN_KEYS = ["MIMO_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "DEEPAI_API_KEY"]
-DUMMY = {k: "dummy-" + k.lower() for k in CHAIN_KEYS}
+CHAIN_KEYS = ["MIMO_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "DEEPAI_API_KEY", "GEMINI_MODELS"]
+DUMMY = {k: "dummy-" + k.lower() for k in ["MIMO_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY"]}
 
 
 class FakeResponse:
@@ -84,17 +84,17 @@ class ChainTests(unittest.TestCase):
     def test_provider_table_order_and_models(self):
         main = load_main(DUMMY)
         names = [p["name"] for p in main.PROVIDERS]
-        self.assertEqual(names, ["mimo", "deepseek", "gemini", "deepai"])
+        self.assertEqual(names, ["mimo", "deepseek", "gemini"])
         models = {p["name"]: p["model"] for p in main.PROVIDERS}
         self.assertEqual(models, {
             "mimo": "mimo-v2.6-flash",
             "deepseek": "deepseek-chat",
             "gemini": "gemini-3.8-flash",
-            "deepai": "text-generator",
         })
         kinds = {p["name"]: p["kind"] for p in main.PROVIDERS}
-        self.assertEqual(kinds["deepai"], "deepai")
-        self.assertTrue(all(kinds[n] == "openai" for n in names[:3]))
+        self.assertTrue(all(kinds[n] == "openai" for n in names))
+        gem = [p for p in main.PROVIDERS if p["name"] == "gemini"][0]
+        self.assertEqual(gem["models"], ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"])
         # chain order is the configured order when all keys are set
         self.assertEqual([p["name"] for p in main.build_providers()], names)
 
@@ -138,21 +138,17 @@ class ChainTests(unittest.TestCase):
         self.assertTrue(ds["headers"]["Authorization"].startswith("Bearer dummy-"))
         self.assertEqual(ds["json"]["model"], "deepseek-chat")
 
-    def test_deepai_adapter_uses_form_data_and_api_key_header(self):
-        main = load_main({"DEEPAI_API_KEY": "dummy-deapai_api_key"})
-
-        async def handler(url, headers, json, data):
-            self.assertIn("api.deepai.org", url)
-            self.assertEqual(headers.get("api-key"), "dummy-deapai_api_key")
-            self.assertIsInstance(data, dict)
-            self.assertIn("text", data)
-            self.assertIn("vault", data["text"].lower())
-            return FakeResponse(200, {"output": "deepai answered"})
-
-        FakeClient.handler = handler
-        answer = asyncio.run(main.llm_query("what is in the vault?", context="some vault text"))
-        self.assertEqual(answer, "deepai answered")
-        self.assertEqual(main.LAST_PROVIDER, "deepai")
+    def test_deepai_is_gone(self):
+        # A leftover DEEPAI_API_KEY must not add a provider or call deepai.org.
+        main = load_main({**DUMMY, "DEEPAI_API_KEY": "dummy-deepai_api_key"})
+        self.assertNotIn("deepai", [p["name"] for p in main.PROVIDERS])
+        src = Path(main.__file__).read_text().lower()
+        self.assertNotIn("deepai.org/api", src.replace("(api.deepai.org/api/text-generator)", ""))
+        self.assertNotIn("_call_deepai", src)
+        self.assertNotIn('getenv("deepai_api_key"', src)
+        from fastapi.testclient import TestClient
+        with TestClient(main.app) as c:
+            self.assertEqual(c.post("/ask", json={"q": "x", "provider": "deepai"}).status_code, 400)
 
     def test_all_providers_down_reports_failure(self):
         main = load_main(DUMMY)
@@ -163,13 +159,15 @@ class ChainTests(unittest.TestCase):
         FakeClient.handler = handler
         answer = asyncio.run(main.llm_query("hello"))
         self.assertTrue(answer.startswith("(LLM query failed:"))
-        self.assertEqual(len(FakeClient.calls), 4)
+        # mimo 1, deepseek 1, gemini tries all four model names
+        self.assertEqual(len(FakeClient.calls), 6)
+        self.assertIn("gemini HTTP 500", answer)
 
     def test_leftover_xai_key_is_ignored(self):
         # A leftover XAI_API_KEY must not add a Grok leg or call api.x.ai.
         main = load_main({**DUMMY, "XAI_API_KEY": "dummy-xai_api_key"})
         names = [p["name"] for p in main.PROVIDERS]
-        self.assertEqual(names, ["mimo", "deepseek", "gemini", "deepai"])
+        self.assertEqual(names, ["mimo", "deepseek", "gemini"])
         self.assertNotIn("grok", names)
         src = Path(main.__file__).read_text()
         self.assertNotIn("api.x.ai", src)
@@ -275,6 +273,113 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(result["llm"]["providers"], ["mimo", "gemini"])
         self.assertTrue(result["llm"]["configured"])
         self.assertNotIn("dummy-", str(result))
+
+
+    def test_gemini_429_falls_through_to_flash_lite(self):
+        main = load_main({"GEMINI_API_KEY": "dummy-gemini_api_key"})
+        seen = []
+
+        async def handler(url, headers, json, data):
+            seen.append(json["model"])
+            if json["model"] in ("gemini-3.8-flash", "gemini-3.5-flash-lite"):
+                return FakeResponse(429, {"error": "quota"})
+            return FakeResponse(200, {"choices": [{"message": {"content": "lite ok"}}]})
+
+        FakeClient.handler = handler
+        self.assertEqual(asyncio.run(main.llm_query("hi", only="gemini")), "lite ok")
+        self.assertEqual(seen, ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
+        self.assertEqual(main.PROVIDER_STATE["gemini"]["last_model"], "gemini-3.1-flash-lite")
+
+    def test_gemini_503_and_empty_reply_fall_through(self):
+        main = load_main({"GEMINI_API_KEY": "dummy-gemini_api_key"})
+        seen = []
+
+        async def handler(url, headers, json, data):
+            seen.append(json["model"])
+            if json["model"] == "gemini-3.8-flash":
+                return FakeResponse(503, {})
+            if json["model"] == "gemini-3.5-flash-lite":
+                return FakeResponse(200, {"choices": [{"message": {"content": "  "}}]})
+            return FakeResponse(200, {"choices": [{"message": {"content": "third ok"}}]})
+
+        FakeClient.handler = handler
+        self.assertEqual(asyncio.run(main.llm_query("hi", only="gemini")), "third ok")
+        self.assertEqual(seen, ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
+
+    def test_gemini_auth_error_does_not_fall_through(self):
+        main = load_main({"GEMINI_API_KEY": "dummy-gemini_api_key"})
+
+        async def handler(url, headers, json, data):
+            return FakeResponse(403, {})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("hi", only="gemini"))
+        self.assertEqual(len(FakeClient.calls), 1)
+        self.assertIn("gemini HTTP 403", answer)
+
+    def test_single_model_provider_429_is_raised_not_retried(self):
+        main = load_main({"DEEPSEEK_API_KEY": "dummy-deepseek_api_key"})
+
+        async def handler(url, headers, json, data):
+            return FakeResponse(429, {})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("hi", only="deepseek"))
+        self.assertEqual(len(FakeClient.calls), 1)
+        self.assertIn("deepseek HTTP 429", answer)
+
+    def test_error_text_is_never_empty_and_names_status(self):
+        main = load_main({"DEEPSEEK_API_KEY": "dummy-deepseek_api_key"})
+
+        async def handler(url, headers, json, data):
+            return FakeResponse(402, {})
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("hi", only="deepseek"))
+        self.assertEqual(answer, "(LLM query failed: deepseek HTTP 402)")
+        err = main.PROVIDER_STATE["deepseek"]["last_error"]
+        self.assertEqual(err["status"], 402)
+        self.assertEqual(err["model"], "deepseek-chat")
+
+    def test_timeout_error_reports_class_name(self):
+        main = load_main({"MIMO_API_KEY": "dummy-mimo_api_key"})
+
+        async def handler(url, headers, json, data):
+            raise httpx.ReadTimeout("")
+
+        FakeClient.handler = handler
+        answer = asyncio.run(main.llm_query("hi", only="mimo"))
+        self.assertEqual(answer, "(LLM query failed: mimo ReadTimeout)")
+        self.assertIsNone(main.PROVIDER_STATE["mimo"]["last_error"]["status"])
+
+    def test_status_shows_provider_state_without_secrets(self):
+        main = load_main({"DEEPSEEK_API_KEY": "dummy-deepseek_api_key"})
+
+        async def handler(url, headers, json, data):
+            return FakeResponse(402, {})
+
+        FakeClient.handler = handler
+        asyncio.run(main.llm_query("hi", only="deepseek"))
+        result = asyncio.run(main.status())
+        self.assertEqual(result["llm"]["provider_state"]["deepseek"]["last_error"]["status"], 402)
+        self.assertNotIn("dummy-", str(result))
+        self.assertNotIn("://", str(result["llm"]["provider_state"]))
+
+    def test_post_ask_reports_model(self):
+        from fastapi.testclient import TestClient
+        main = load_main({"GEMINI_API_KEY": "dummy-gemini_api_key"})
+
+        async def handler(url, headers, json, data):
+            if json["model"] == "gemini-3.8-flash":
+                return FakeResponse(429, {})
+            return FakeResponse(200, {"choices": [{"message": {"content": "PASS"}}]})
+
+        FakeClient.handler = handler
+        with TestClient(main.app) as c:
+            r = c.post("/ask", json={"q": "x", "provider": "gemini", "raw": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["provider"], "gemini")
+            self.assertEqual(r.json()["model"], "gemini-3.5-flash-lite")
 
 
 if __name__ == "__main__":

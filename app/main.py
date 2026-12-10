@@ -35,8 +35,9 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 # LLM provider chain (for /ask endpoint)
 # ---------------------------------------------------------------------------
 # Order is fixed (Roger, Dec 5 2026): MiMo first (cheapest, works well),
-# then DeepSeek, then Gemini (the free backstop), then DeepAI last (old,
-# weak model; no chat endpoint — see _call_deepai). Grok was removed from
+# then DeepSeek, then Gemini (the free backstop). DeepAI was removed on
+# 2026-12-10: its text API (api.deepai.org/api/text-generator) was retired by
+# DeepAI, so every call failed. Grok was removed from
 # this service's chain on 2026-12-05 and is not called, even if an
 # XAI_API_KEY is still set in the environment.
 # A provider is skipped when its key is not set, so nothing changes at
@@ -47,14 +48,13 @@ PROVIDERS = [
     {"name": "mimo", "kind": "openai", "base": "https://api.xiaomimimo.com/v1", "path": "/chat/completions", "key": os.getenv("MIMO_API_KEY", ""), "model": "mimo-v2.6-flash"},
     {"name": "deepseek", "kind": "openai", "base": "https://api.deepseek.com/v1", "path": "/chat/completions", "key": os.getenv("DEEPSEEK_API_KEY", ""), "model": "deepseek-chat"},
     {"name": "gemini", "kind": "openai", "base": "https://generativelanguage.googleapis.com/v1beta/openai", "path": "/chat/completions", "key": os.getenv("GEMINI_API_KEY", ""), "model": "gemini-3.8-flash",
-     # gemini-2.5-pro was retired by Google (routing ended with 404s by 2026-12-06).
-     # Tried in order; a 404 (model gone) moves to the next name.
-     "models": [m.strip() for m in os.getenv("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-2.5-flash-lite").split(",") if m.strip()]},
-    # DeepAI is the one provider that is NOT OpenAI-compatible: its text API
-    # takes form-data with a `text` field, an `api-key` header, and answers
-    # {"output": "..."}. Handled by _call_deepai below, not by _call_one.
-    # API access needs a DeepAI Pro subscription.
-    {"name": "deepai", "kind": "deepai", "base": "https://api.deepai.org/api", "path": "/text-generator", "key": os.getenv("DEEPAI_API_KEY", ""), "model": "text-generator"},
+     # Tried in order. On a 429 (quota), 5xx, 404 (model gone), 400 or an
+     # empty reply the next name is tried, so a full free-tier quota on the
+     # main model falls through to the lighter flash-lite models (each model
+     # has its own free-tier quota). All names are listed as live on
+     # ai.google.dev/gemini-api/docs/deprecations (checked 2026-12-10);
+     # gemini-2.5-pro was retired by Google (404s by 2026-12-06).
+     "models": [m.strip() for m in os.getenv("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite").split(",") if m.strip()]},
 ]
 
 PROVIDER_TIMEOUT_S = float(os.getenv("PROVIDER_TIMEOUT_S", "70"))
@@ -63,6 +63,40 @@ PROVIDER_TIMEOUT_S = float(os.getenv("PROVIDER_TIMEOUT_S", "70"))
 # /status for health checks. Names only — no key is ever logged or returned.
 LAST_PROVIDER = None
 PROVIDER_FAILS = {}
+# Per provider: last answering model, last success time, last error (status
+# code and class only, never a URL or key). Shown in /status.
+PROVIDER_STATE = {}
+# Statuses that mean "this model is not usable right now": try the next model
+# name (Gemini quota 429, upstream 5xx, retired model 404, rejected params 400).
+NEXT_MODEL_STATUSES = {400, 404, 429, 500, 502, 503, 504}
+
+
+def describe_error(e: Exception) -> str:
+    """Readable error text that is never empty: HTTP status or exception class."""
+    if isinstance(e, httpx.HTTPStatusError):
+        resp = e.response
+        reason = getattr(resp, "reason_phrase", "") or ""
+        return f"HTTP {resp.status_code} {reason}".strip()
+    msg = str(e).strip()
+    name = type(e).__name__
+    return f"{name}: {msg[:80]}" if msg else name
+
+
+def _record_ok(name: str, model: str):
+    st = PROVIDER_STATE.setdefault(name, {})
+    st["last_ok"] = datetime.now(timezone.utc).isoformat()
+    st["last_model"] = model
+
+
+def _record_error(name: str, e: Exception, model: str = ""):
+    st = PROVIDER_STATE.setdefault(name, {})
+    status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+    st["last_error"] = {
+        "status": status,
+        "error": describe_error(e),
+        "model": model,
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def build_providers() -> list:
@@ -280,14 +314,17 @@ def vault_file_tree() -> list[str]:
 async def _call_one(provider: dict, system_prompt: str, user_content: str, max_tokens: int = 1024) -> str:
     """One OpenAI-compatible chat-completions call.
 
-    A provider may list several model names ("models"); a 404 (model
-    retired) moves to the next name. A 400 is retried once without
-    temperature, which some newer models no longer accept.
+    A provider may list several model names ("models"). When one model is
+    unusable (404 retired, 429 quota, 5xx, 400 after the temperature retry,
+    or an empty reply) the next name is tried. A 400 is retried once without
+    temperature, which some newer models no longer accept. Auth errors (401,
+    403) and a single-model provider's errors are raised at once.
     """
     models = provider.get("models") or [provider["model"]]
     last_exc = None
     async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_S) as client:
-        for model in models:
+        for idx, model in enumerate(models):
+            more = idx < len(models) - 1
             for with_temp in (True, False):
                 payload = {
                     "model": model,
@@ -308,49 +345,33 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
                     resp.raise_for_status()
                 except httpx.HTTPStatusError as e:
                     last_exc = e
+                    _record_error(provider["name"], e, model)
                     if resp.status_code == 400 and with_temp:
                         continue  # retry without temperature
-                    if resp.status_code in (400, 404) and len(models) > 1:
+                    if resp.status_code in NEXT_MODEL_STATUSES and more:
+                        log.warning(f"{provider['name']} model {model}: {describe_error(e)}; trying the next model")
                         break  # next model name
                     raise
                 data = resp.json()
                 text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
                 if not text.strip():
-                    raise ValueError("empty reply")
+                    last_exc = ValueError("empty reply")
+                    if more:
+                        log.warning(f"{provider['name']} model {model}: empty reply; trying the next model")
+                        break
+                    raise last_exc
+                _record_ok(provider["name"], model)
                 return text
     raise last_exc or ValueError("no model answered")
 
 
-async def _call_deepai(provider: dict, system_prompt: str, user_content: str) -> str:
-    """DeepAI adapter — the one provider that is not OpenAI-compatible.
-
-    POSTs form-data {text} to api.deepai.org/api/text-generator with an
-    `api-key` header and returns the "output" string. The system prompt and
-    the user message are joined into the single text field. Last in the
-    chain; an old, weak model — better than silence when every other
-    provider is down. API access needs a DeepAI Pro subscription.
-    """
-    async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_S) as client:
-        resp = await client.post(
-            f"{provider['base']}{provider['path']}",
-            headers={"api-key": provider["key"]},
-            data={"text": system_prompt + "\n\n" + user_content},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        text = (data or {}).get("output") or ""
-        if not text.strip():
-            raise ValueError("empty reply")
-        return text
-
-
 async def llm_query(prompt: str, context: str = "", only: str = "", system: str = "", max_tokens: int = 1024) -> str:
-    """Ask the four-provider chain.
+    """Ask the three-provider chain.
 
     Providers are tried in order. Any failure (network error, non-200,
     empty reply, timeout) moves on to the next one, so a caller only sees
-    a failure when EVERY provider is down. Order: MiMo, DeepSeek, Gemini,
-    DeepAI. The last provider that answered is recorded in
+    a failure when EVERY provider is down. Order: MiMo, DeepSeek, Gemini.
+    The last provider that answered is recorded in
     LAST_PROVIDER for health checks.
     """
     global LAST_PROVIDER
@@ -375,17 +396,16 @@ async def llm_query(prompt: str, context: str = "", only: str = "", system: str 
     last_err = None
     for provider in chain:
         try:
-            if provider["kind"] == "deepai":
-                text = await _call_deepai(provider, system_prompt, user_content)
-            else:
-                text = await _call_one(provider, system_prompt, user_content, max_tokens)
+            text = await _call_one(provider, system_prompt, user_content, max_tokens)
             LAST_PROVIDER = provider["name"]
             return text
         except Exception as e:
             PROVIDER_FAILS[provider["name"]] = PROVIDER_FAILS.get(provider["name"], 0) + 1
-            log.error(f"Provider failed: {provider['name']} {str(e)[:120]}")
-            last_err = e
-    return f"(LLM query failed: {str(last_err)[:100]})"
+            if not isinstance(e, httpx.HTTPStatusError):
+                _record_error(provider["name"], e)
+            log.error(f"Provider failed: {provider['name']} {describe_error(e)}")
+            last_err = f"{provider['name']} {describe_error(e)}"
+    return f"(LLM query failed: {str(last_err)[:160]})"
 
 # ---------------------------------------------------------------------------
 # Routes
@@ -433,6 +453,7 @@ async def status():
             "configured": bool(build_providers()),
             "providers": [p["name"] for p in build_providers()],
             "last_provider": LAST_PROVIDER,
+            "provider_state": PROVIDER_STATE,
         },
         "ask_protection": ask_guard_summary(),
         "federation": "NextXus",
@@ -479,7 +500,7 @@ async def query(
 async def ask(
     request: Request,
     q: str = Query(..., description="Question to ask about the vault"),
-    provider: str = Query("", description="Optional: one provider only (mimo, deepseek, gemini, deepai)"),
+    provider: str = Query("", description="Optional: one provider only (mimo, deepseek, gemini)"),
 ):
     """Ask a question about the vault using LLM + vault context."""
     await guard_ask(request)  # 403 / 429 before any AI credit is spent
@@ -536,7 +557,9 @@ async def ask_post(request: Request):
         sources = [r["file"] for r in vault_results]
     answer = await llm_query(q, context, only=only, system=system, max_tokens=max_tokens)
     ok = not answer.startswith("(LLM ")
-    return {"answer": answer, "provider": (only or LAST_PROVIDER) if ok else None, "ok": ok, "sources": sources}
+    served = (only or LAST_PROVIDER) if ok else None
+    model = (PROVIDER_STATE.get(served or "", {}) or {}).get("last_model") if served else None
+    return {"answer": answer, "provider": served, "ok": ok, "sources": sources, "model": model}
 
 
 @app.get("/files")

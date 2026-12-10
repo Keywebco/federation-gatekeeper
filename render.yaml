@@ -7,8 +7,9 @@ services:
     branch: main
     healthCheckPath: /health
     envVars:
-      # Four-provider chain (app/main.py). A provider is skipped when its
-      # key is not set. Set all four: MiMo, DeepSeek, Gemini, DeepAI.
+      # Three-provider chain (app/main.py). A provider is skipped when its
+      # key is not set. Set all three: MiMo, DeepSeek, Gemini. DeepAI was
+      # removed 2026-12-10 (its text API is retired).
       # Grok / XAI_API_KEY was removed from this chain on 2026-12-05.
       # API_KEY and API_BASE (Emergent) were removed — the /ask path no
       # longer posts to Emergent.
@@ -17,8 +18,6 @@ services:
       - key: DEEPSEEK_API_KEY
         sync: false
       - key: GEMINI_API_KEY
-        sync: false
-      - key: DEEPAI_API_KEY
         sync: false
       - key: GITHUB_TOKEN
         sync: false
