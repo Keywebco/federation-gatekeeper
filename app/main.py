@@ -55,7 +55,46 @@ PROVIDERS = [
      # ai.google.dev/gemini-api/docs/deprecations (checked 2026-12-10);
      # gemini-2.5-pro was retired by Google (404s by 2026-12-06).
      "models": [m.strip() for m in os.getenv("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite").split(",") if m.strip()]},
+    # OpenRouter (added 2026-12-10, Roger: "Openrouter API added"): a second fact
+    # checker from different model families. FREE models only: every model id
+    # must end in ":free" (openrouter_model_ok, enforced again at call time), so
+    # nothing here can bill. It is never MiMo/Xiaomi (the blog writer) or Grok/xAI.
+    # pinned_only: it answers only when a caller names provider=openrouter, so the
+    # free daily allowance (about 50 requests) is kept for fact checks and the
+    # unpinned MiMo > DeepSeek > Gemini chain never reaches it.
+    # Model list checked against openrouter.ai/api/v1/models on 2026-12-10;
+    # different families, tried in order on 429 / 5xx / 404 / empty reply.
+    {"name": "openrouter", "kind": "openai", "base": "https://openrouter.ai/api/v1", "path": "/chat/completions",
+     "key": os.getenv("OPENROUTER_API_KEY", ""), "pinned_only": True, "free_only": True,
+     "extra_headers": {"HTTP-Referer": "https://next-xus.net", "X-Title": "Federation Gatekeeper"},
+     "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+     "models": []},
 ]
+
+# Words that must never appear in an OpenRouter model id: the writer (MiMo /
+# Xiaomi) and Grok / xAI.
+OPENROUTER_FORBIDDEN = ("mimo", "xiaomi", "grok", "x-ai", "xai")
+OPENROUTER_DEFAULT_MODELS = "nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,meta/muse-ember-1.1:free"
+
+
+def openrouter_model_ok(model: str) -> bool:
+    """True only for a free model id (ends in ':free') that is not MiMo/Xiaomi or Grok/xAI."""
+    m = (model or "").strip().lower()
+    return bool(m) and m.endswith(":free") and not any(bad in m for bad in OPENROUTER_FORBIDDEN)
+
+
+def _openrouter_models() -> list:
+    names = [m.strip() for m in os.getenv("OPENROUTER_MODELS", OPENROUTER_DEFAULT_MODELS).split(",") if m.strip()]
+    return [m for m in names if openrouter_model_ok(m)]
+
+
+for _p in PROVIDERS:
+    if _p["name"] == "openrouter":
+        _p["models"] = _openrouter_models()
+        if _p["models"]:
+            _p["model"] = _p["models"][0]
+        else:
+            _p["key"] = ""  # no safe model configured: provider disabled
 
 PROVIDER_TIMEOUT_S = float(os.getenv("PROVIDER_TIMEOUT_S", "70"))
 
@@ -325,6 +364,8 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
     async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_S) as client:
         for idx, model in enumerate(models):
             more = idx < len(models) - 1
+            if provider.get("free_only") and not openrouter_model_ok(model):
+                raise ValueError("refusing a non-free or forbidden OpenRouter model")
             for with_temp in (True, False):
                 payload = {
                     "model": model,
@@ -338,7 +379,8 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
                     payload["temperature"] = 0.8
                 resp = await client.post(
                     f"{provider['base']}{provider['path']}",
-                    headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"},
+                    headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json",
+                             **(provider.get("extra_headers") or {})},
                     json=payload,
                 )
                 try:
@@ -366,7 +408,7 @@ async def _call_one(provider: dict, system_prompt: str, user_content: str, max_t
 
 
 async def llm_query(prompt: str, context: str = "", only: str = "", system: str = "", max_tokens: int = 1024) -> str:
-    """Ask the three-provider chain.
+    """Ask the provider chain (MiMo, DeepSeek, Gemini; OpenRouter only when pinned).
 
     Providers are tried in order. Any failure (network error, non-200,
     empty reply, timeout) moves on to the next one, so a caller only sees
@@ -383,8 +425,9 @@ async def llm_query(prompt: str, context: str = "", only: str = "", system: str 
     if system:
         system_prompt = system
     user_content = f"Vault context:\n{context}\n\nQuestion: {prompt}" if context else prompt
-    chain = build_providers()
+    chain = [p for p in build_providers() if not p.get("pinned_only")]
     if only:
+        chain = build_providers()
         # Federation advisor loop: the caller asks for one named provider so
         # the advisor is a different model from the builder. No fallback to
         # another provider, so the reply is never silently from the builder.
@@ -500,7 +543,7 @@ async def query(
 async def ask(
     request: Request,
     q: str = Query(..., description="Question to ask about the vault"),
-    provider: str = Query("", description="Optional: one provider only (mimo, deepseek, gemini)"),
+    provider: str = Query("", description="Optional: one provider only (mimo, deepseek, gemini, openrouter)"),
 ):
     """Ask a question about the vault using LLM + vault context."""
     await guard_ask(request)  # 403 / 429 before any AI credit is spent
