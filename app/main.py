@@ -17,12 +17,14 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, Request, HTTPException, Query
+from fastapi import FastAPI, Request, HTTPException, Query, Depends
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from dotenv import load_dotenv
 
-from app.ask_guard import guard_ask, summary as ask_guard_summary
+from app.ask_guard import guard_ask, require_private_key, summary as ask_guard_summary
+
+PRIVATE = [Depends(require_private_key)]  # 401 unless keyed; fails closed
 
 load_dotenv()
 
@@ -575,7 +577,7 @@ async def health():
     return {"status": "ok", "service": "federation-gatekeeper"}
 
 
-@app.post("/sync")
+@app.post("/sync", dependencies=PRIVATE)
 async def sync():
     """Trigger vault sync from GitHub."""
     result = clone_or_pull()
@@ -588,7 +590,7 @@ async def sync():
     }
 
 
-@app.get("/query")
+@app.get("/query", dependencies=PRIVATE)
 async def query(
     q: str = Query(..., description="Search query for vault files"),
     limit: int = Query(10, ge=1, le=50),
@@ -674,7 +676,7 @@ async def ask_post(request: Request):
             "cost_usd": LAST_COST.get(served) if served else None}
 
 
-@app.get("/files")
+@app.get("/files", dependencies=PRIVATE)
 async def files():
     """List all vault files."""
     tree = vault_file_tree()
@@ -684,7 +686,7 @@ async def files():
     }
 
 
-@app.get("/file/{path:path}")
+@app.get("/file/{path:path}", dependencies=PRIVATE)
 async def read_file(path: str):
     """Read a specific vault file."""
     file_path = VAULT_DIR / path
@@ -726,7 +728,7 @@ async def stop_workflows():
     stop_scheduler()
 
 
-@app.get("/api/workflows")
+@app.get("/api/workflows", dependencies=PRIVATE)
 async def list_workflows():
     """List all registered workflows with status."""
     return {
@@ -735,7 +737,7 @@ async def list_workflows():
     }
 
 
-@app.get("/api/workflows/{workflow_id}/run")
+@app.get("/api/workflows/{workflow_id}/run", dependencies=PRIVATE)
 async def trigger_workflow(workflow_id: str):
     """Manually trigger a workflow execution."""
     if workflow_id not in WORKFLOWS:
@@ -752,7 +754,7 @@ async def trigger_workflow(workflow_id: str):
     }
 
 
-@app.get("/api/workflows/{workflow_id}/logs")
+@app.get("/api/workflows/{workflow_id}/logs", dependencies=PRIVATE)
 async def workflow_logs(workflow_id: str, limit: int = 20):
     """Retrieve execution logs for a specific workflow."""
     if workflow_id not in WORKFLOWS:
@@ -765,7 +767,7 @@ async def workflow_logs(workflow_id: str, limit: int = 20):
     }
 
 
-@app.get("/api/logs")
+@app.get("/api/logs", dependencies=PRIVATE)
 async def all_logs(limit: int = 50):
     """Retrieve all workflow execution logs."""
     logs = get_logs(limit=limit)
@@ -775,7 +777,7 @@ async def all_logs(limit: int = 50):
     }
 
 
-@app.get("/api/federation")
+@app.get("/api/federation", dependencies=PRIVATE)
 async def federation_overview():
     """Full federation overview: vault + workflows + service health."""
     stats = vault_stats()
