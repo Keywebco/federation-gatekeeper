@@ -203,3 +203,42 @@ def summary() -> dict:
         "anon_used_today": _day["anon"],
         "keyed_used_today": _day["keyed"],
     }
+
+
+# ---------------------------------------------------------------------------
+# Private routes (vault files, search, sync, workflows, logs)
+# ---------------------------------------------------------------------------
+# Roger, 2026-12-08: "lockdown after sample". Approved for deploy 2026-12-14,
+# 6:55 PM CT ("Yes on all"). The public site keeps one free sample question
+# (/ask, rate-limited above). Everything that exposes the private vault or
+# runs automation needs a key:
+#   header  X-Gatekeeper-Key: <GATEKEEPER_ASK_KEY>
+#   or      Authorization: Bearer <GATEKEEPER_ASK_KEY>
+# Constant-time compare. FAIL CLOSED: if GATEKEEPER_ASK_KEY is unset, every
+# private request gets 401. GitHub Actions tokens are NOT accepted here,
+# because a pull request from a fork can run its own workflow code with a
+# token minted for a Keywebco repo; that is fine for spending capped AI
+# credit, not for reading the private vault.
+
+def private_key_ok(request: Request) -> bool:
+    expected = os.getenv("GATEKEEPER_ASK_KEY", "")
+    if not expected:
+        return False
+    given = (request.headers.get("x-gatekeeper-key") or "").strip()
+    if not given:
+        auth = (request.headers.get("authorization") or "").strip()
+        if auth[:7].lower() == "bearer ":
+            given = auth[7:].strip()
+    if not given:
+        return False
+    return hmac.compare_digest(given.encode(), expected.encode())
+
+
+async def require_private_key(request: Request) -> None:
+    """FastAPI dependency: 401 unless the request carries the private key."""
+    if not private_key_ok(request):
+        raise HTTPException(
+            status_code=401,
+            detail="Key required. This route is private.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
